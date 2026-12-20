@@ -16,12 +16,8 @@ export default defineConfig({
       formats: ['es', 'umd']
     },
     rollupOptions: {
-      external: ['gsap'],
       output: {
         exports: 'named',
-        globals: {
-          'gsap': 'gsap'
-        },
         assetFileNames: (assetInfo) => {
           if (assetInfo.name === 'style.css') {
             return 'carousel.css';

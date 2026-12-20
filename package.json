@@ -1,7 +1,7 @@
 {
   "name": "infinite-slide-carousel",
-  "description": "Infinite slider based on the GSAP library",
-  "version": "1.4.0",
+  "description": "Dependency-free infinite slide carousel driven by the Web Animations API",
+  "version": "1.5.0",
   "private": false,
   "type": "module",
   "main": "./dist/lib/gsap-slide-carousel.umd.js",
@@ -37,11 +37,11 @@
     "perf:report": "node performance/scripts/performance-report.mjs"
   },
   "keywords": [
-    "gsap",
     "slider",
     "carousel",
     "infinite",
     "animation",
+    "web-animations",
     "typescript"
   ],
   "author": "YoonSuhyeok",
@@ -49,11 +49,7 @@
   "devDependencies": {
     "@playwright/test": "^1.56.1",
     "@types/node": "^24.10.1",
-    "gsap": "^3.13.0",
     "typescript": "~5.8.3",
     "vite": "^6.3.5"
-  },
-  "peerDependencies": {
-    "gsap": "^3.12.0"
   }
 }

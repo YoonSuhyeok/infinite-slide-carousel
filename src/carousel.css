@@ -1,8 +1,3 @@
-/**
- * GSAP Slide Carousel Styles
- * Version: 1.0.0
- */
-
 /* ===== Base Styles ===== */
 .gsap-carousel-container {
   position: relative;
@@ -18,13 +13,12 @@
   cursor: grabbing;
 }
 
-.gsap-carousel-slide {
-  position: absolute;
-  top: 0;
-  left: 0;
-  flex-shrink: 0;
-  box-sizing: border-box;
+.gsap-carousel-track {
   will-change: transform;
+}
+
+.gsap-carousel-slide {
+  box-sizing: border-box;
 }
 
 /* ===== Optional: Fade Edges Effect ===== */
@@ -45,19 +39,6 @@
   );
 }
 
-/* ===== CSS Custom Properties for Customization ===== */
-.gsap-carousel-container {
-  --carousel-slide-gap: 16px;
-}
-
-.gsap-carousel-slide {
-  margin-right: var(--carousel-slide-gap);
-}
-
-.gsap-carousel-slide:last-child {
-  margin-right: 0;
-}
-
 /* ===== Accessibility ===== */
 .gsap-carousel-slide:focus-visible {
   outline: 2px solid #4a90e2;
@@ -65,9 +46,3 @@
   border-radius: 4px;
 }
 
-/* ===== Reduced Motion Support ===== */
-@media (prefers-reduced-motion: reduce) {
-  .gsap-carousel-inner {
-    will-change: auto;
-  }
-}

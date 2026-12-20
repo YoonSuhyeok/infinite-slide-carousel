@@ -1,4 +1,3 @@
-import gsap from "gsap";
 import type {
   CarouselOptions,
   IGsapSlideCarousel,
@@ -7,538 +6,476 @@ import type {
   ReadyCallback
 } from "./carousel-types";
 
-// Debug logger (프로덕션 빌드에서 제거됨)
-const debug = {
-  log: (...args: any[]) => {
-    if (import.meta.env.DEV || import.meta.env.VITEST) {
-      console.log('[GsapCarousel]', ...args);
-    }
-  },
-  warn: (...args: any[]) => {
-    if (import.meta.env.DEV || import.meta.env.VITEST) {
-      console.warn('[GsapCarousel]', ...args);
-    }
-  }
-};
+type PauseReason = 'user' | 'drag' | 'hover' | 'hidden' | 'hold';
+
+interface Layout {
+  view: number;
+  width: number;
+  stride: number;
+  loop: number;
+  start: number;
+}
+
+interface Drag {
+  pointerId: number;
+  startX: number;
+  startTravel: number;
+  moved: boolean;
+}
+
+const DRAG_THRESHOLD = 5;
+const SNAP_DURATION = 300;
+const EXPOSURE_INTERVAL = 100;
+/** currentTime 이 음수가 되지 않도록 앞에 깔아 두는 바퀴 수 (드래그로 뒤로 가도 양수 유지) */
+const TRAVEL_BIAS = 10000;
+
+const translateX = (x: number) => `translate3d(${x}px, 0px, 0px)`;
+const wrap = (phase: number) => phase - Math.floor(phase);
+
+const instances = new WeakMap<HTMLElement, GsapSlideCarousel>();
 
 /**
- * GSAP 기반 무한 슬라이드 캐러셀 라이브러리
- * 
+ * 무한 슬라이드 캐러셀.
+ * 슬라이드를 트랙 하나에 담고 트랙만 Web Animations API 로 움직인다. 매 프레임 JS 를 돌리지 않는다.
+ * 이름은 1.4.0 까지 GSAP 을 쓰던 시절과의 호환을 위해 유지한다.
+ *
  * @example
  * ```typescript
- * import GsapSlideCarousel from '@gsap-slide-carousel/carousel';
- * import '@gsap-slide-carousel/carousel/styles';
- * 
- * // 방법 1: containerSelector로 자동 초기화 (여러 개 있으면 모두 초기화)
- * const result = GsapSlideCarousel.create({
- *   containerSelector: '.gsap-carousel-container',
- *   autoSlideSpeed: 100,
- *   direction: 'left' // 'left' 또는 'right'
- * });
- * // result는 단일 인스턴스 또는 배열
- * 
- * // 방법 2: 단일 요소만 초기화 (multiple: false)
+ * import GsapSlideCarousel from 'infinite-slide-carousel';
+ * import 'infinite-slide-carousel/styles';
+ *
  * const carousel = GsapSlideCarousel.create({
- *   containerSelector: '.gsap-carousel-container',
+ *   container: '#my-carousel',
  *   multiple: false,
- *   autoSlideSpeed: 100
- * });
- * 
- * // 방법 3: Element 직접 전달
- * const carousel2 = GsapSlideCarousel.create({
- *   container: document.getElementById('my-carousel'),
- *   autoSlideSpeed: 100
- * });
- * 
- * // 방법 4: 모든 캐러셀 명시적 초기화
- * const carousels = GsapSlideCarousel.initAll('.gsap-carousel-container', {
- *   autoSlideSpeed: 100,
- *   pauseOnHover: true
+ *   transitionDuration: 3000,
+ *   direction: 'left'
  * });
  * ```
  */
 class GsapSlideCarousel implements IGsapSlideCarousel {
-  // DOM 요소
-  private slidesContainer: HTMLElement;
-  private slides: HTMLElement[] = [];
-  
-  // 설정
-  private direction: 'left' | 'right';
+  private readonly container: HTMLElement;
+  private readonly slideClass: string;
+  private readonly originals: HTMLElement[];
+  private readonly originalStyles: Array<string | null>;
+  private readonly track: HTMLElement | null = null;
+  private readonly frozen: boolean;
+  private readonly minSlideCount?: number;
+
+  private readonly direction: 'left' | 'right';
   private autoSlideSpeed?: number;
   private transitionDuration?: number;
-  private slideSpace: number;
-  private minSlideCount?: number;
-  private fillContainerWidth: boolean;
-  private initialOffset: number;
-  private enableDrag: boolean;
-  private pauseOnHover: boolean;
-  private pauseOnHidden: boolean;
-  
-  // 클래스명
-  private classNames = {
-    container: 'gsap-carousel-container',
-    slide: 'gsap-carousel-slide'
-  };
-  
-  // 콜백
-  private onExpose?: ExposureCallback;
-  private onClick?: ClickCallback;
-  private onReady?: ReadyCallback;
-  
-  // 애니메이션 상태
-  private animation: gsap.core.Tween | null = null;
-  private isPausedState = false;
-  private isAnimationDisabled = false;  // minSlideCount 조건으로 애니메이션 비활성화
-  
-  // 드래그 상태
-  private isDragging = false;
-  private isTouchDragging = false;
-  private dragStartX = 0;
-  private startProgress = 0;
-  private hasDragged = false; // 실제로 드래그했는지 여부
-  
-  // 슬라이드 정보
-  private stride = 0;  // 슬라이드 하나의 너비 + gap
-  private totalSlides = 0;
-  private totalDistance = 0;  // stride * totalSlides
-  
-  // 노출 추적
-  private lastExposedIndexes: number[] = [];
+  private readonly slideSpace: number;
+  private readonly fillContainerWidth: boolean;
+  private readonly initialOffset: number;
+  private readonly snapOnRelease: boolean;
+  private readonly resumeDelay: number;
 
-  /**
-   * @param container 컨테이너 요소
-   * @param options 캐러셀 옵션
-   */
-  private constructor(
-    container: HTMLElement,
-    options: CarouselOptions = {}
-  ) {
-    this.slidesContainer = container;
-    
-    // 옵션 설정
+  private readonly onExpose?: ExposureCallback;
+  private readonly onClick?: ClickCallback;
+  private readonly onReady?: ReadyCallback;
+
+  private layout: Layout | null = null;
+  private animation: Animation | null = null;
+  private duration = 0;
+  private staticTravel = 0;
+  private readonly pauseReasons = new Set<PauseReason>();
+  private readonly exposed = new Set<number>();
+  private exposureTimer: ReturnType<typeof setInterval> | null = null;
+  private drag: Drag | null = null;
+  private snapFrame = 0;
+  private holdTimer: ReturnType<typeof setTimeout> | null = null;
+  private suppressClick = false;
+  private cleanups: Array<() => void> = [];
+  private destroyed = false;
+
+  private constructor(container: HTMLElement, options: CarouselOptions = {}) {
+    instances.get(container)?.destroy();
+    instances.set(container, this);
+    this.container = container;
     this.direction = options.direction ?? 'left';
     this.autoSlideSpeed = options.autoSlideSpeed;
     this.transitionDuration = options.transitionDuration;
     this.slideSpace = options.slideSpace ?? 16;
-    this.minSlideCount = options.minSlideCount;
     this.fillContainerWidth = options.fillContainerWidth ?? false;
     this.initialOffset = options.initialOffset ?? 0;
-    this.enableDrag = options.enableDrag ?? true;
-    this.pauseOnHover = options.pauseOnHover ?? true;
-    this.pauseOnHidden = options.pauseOnHidden ?? true;
-    
-    // 커스텀 클래스명 병합
-    if (options.classNames) {
-      this.classNames = { ...this.classNames, ...options.classNames };
-    }
-    
-    // 콜백 설정
+    this.snapOnRelease = options.snapOnRelease ?? true;
+    this.resumeDelay = Math.max(0, options.resumeDelay ?? 2500);
     this.onExpose = options.onExpose;
     this.onClick = options.onClick;
     this.onReady = options.onReady;
-    
-    // 초기화
-    this.init();
+
+    this.slideClass = options.classNames?.slide ?? 'gsap-carousel-slide';
+    this.originals = Array.from(container.querySelectorAll<HTMLElement>(`.${this.slideClass}`));
+    this.originalStyles = this.originals.map((slide) => slide.getAttribute('style'));
+    const minSlideCount = options.minSlideCount;
+    this.minSlideCount = minSlideCount;
+    this.frozen = minSlideCount !== undefined && minSlideCount > 0 && this.originals.length <= minSlideCount;
+
+    if (options.autoplay === false) this.pauseReasons.add('user');
+
+    if (this.originals.length > 0) {
+      this.track = document.createElement('div');
+      this.track.className = 'gsap-carousel-track';
+      this.track.style.cssText =
+        'display:flex;align-items:flex-start;width:max-content;touch-action:pan-y;user-select:none;-webkit-user-select:none';
+      const group = this.createGroup();
+      this.originals[0].before(this.track);
+      this.track.append(group);
+      this.originals.forEach((slide, i) => {
+        slide.setAttribute('style', `${this.originalStyles[i] ?? ''};position:relative`);
+        group.append(slide);
+      });
+    }
+
+    this.addEventListeners(options);
+    this.measure();
+    if (!this.track) queueMicrotask(() => this.notifyReady());
   }
 
   // ===== Private Methods =====
 
-  private init() {
-    debug.log('Initializing carousel', this.slidesContainer);
-    this.waitForImagesLoaded(this.slidesContainer, () => {
-      this.initializeCarousel();
-      this.addEventListeners();
-      debug.log('Carousel ready');
-      this.onReady?.();
-    });
+  private listen(target: EventTarget, type: string, handler: (e: any) => void) {
+    target.addEventListener(type, handler);
+    this.cleanups.push(() => target.removeEventListener(type, handler));
   }
 
-  private initializeCarousel() {
-    // 슬라이드 검색
-    this.slides = Array.from(
-      this.slidesContainer.querySelectorAll(`.${this.classNames.slide}`)
-    ) as HTMLElement[];
+  private createGroup(): HTMLElement {
+    const group = document.createElement('div');
+    group.className = 'gsap-carousel-group';
+    group.style.cssText = `display:grid;grid-auto-flow:column;align-items:start;flex:none;column-gap:${this.slideSpace}px`;
+    return group;
+  }
 
-    if (this.slides.length === 0) {
-      debug.warn('No slides found');
-      return;
+  private notifyReady() {
+    if (!this.destroyed) this.onReady?.();
+  }
+
+  private measure() {
+    if (!this.track || this.destroyed) return;
+    const view = this.container.clientWidth;
+    const width = this.originals[0].getBoundingClientRect().width;
+    const stride = width + this.slideSpace;
+    if (view <= 0 || width <= 0 || stride <= 0) return;
+    const previous = this.layout;
+    if (previous && previous.view === view && previous.width === width) return;
+
+    const travel = this.travel();
+    const n = this.originals.length;
+    const loop = this.fillContainerWidth ? Math.max(n * stride, view) : n * stride;
+    const lead = loop - (n - 1) * stride - width;
+    const start = this.initialOffset - loop * Math.ceil((this.initialOffset - lead) / loop);
+    this.layout = { view, width, stride, loop, start };
+
+    this.renderGroups();
+    this.startMotion(travel);
+    if (!previous) queueMicrotask(() => this.notifyReady());
+  }
+
+  private renderGroups() {
+    const track = this.track!;
+    const { view, width, stride, loop, start } = this.layout!;
+    const n = this.originals.length;
+    let count = n;
+    if (!this.frozen) {
+      while (start - loop + Math.floor(count / n) * loop + (count % n) * stride < view) count++;
     }
-
-    debug.log(`Found ${this.slides.length} slides`);
-
-    this.calculateDimensions();
-    this.setupSlidePositions();
-    this.setupSlideClickEvents();
-    this.startContinuousAutoSlide();
-    this.reportExposure();
+    while (track.children.length > 1) track.lastElementChild!.remove();
+    for (let first = n; first < count; first += n) {
+      const group = this.createGroup();
+      group.setAttribute('aria-hidden', 'true');
+      for (let k = first; k < Math.min(first + n, count); k++) {
+        group.append(this.originals[k - first].cloneNode(true));
+      }
+      track.append(group);
+    }
+    for (const group of Array.from(track.children) as HTMLElement[]) {
+      group.style.gridAutoColumns = `${width}px`;
+      group.style.width = `${loop}px`;
+    }
   }
 
-  // origin.ts 패턴: 각 슬라이드의 초기 위치 설정 및 stride 계산
-  private calculateDimensions() {
-    this.totalSlides = this.slides.length;
-    
-    // 화면을 채우기 위한 최소 슬라이드 수 확인
-    const containerWidth = this.slidesContainer.offsetWidth || window.innerWidth;
-    
-    // 첫 번째 슬라이드로 stride 계산
-    const firstSlide = this.slides[0];
-    const slideWidth = firstSlide.offsetWidth;
-    this.stride = slideWidth + this.slideSpace;
-    
-    // 슬라이드가 부족하면 복제
-    // minSlideCount가 undefined이면 자동 계산 (기존 동작)
-    // minSlideCount가 양수이면:
-    //   - 해당 값 이하일 때: 복제 안하고 애니메이션도 비활성화
-    //   - 해당 값 초과일 때: 화면을 채우기 위해 필요시 복제
-    const autoMinSlides = Math.ceil(containerWidth / this.stride) + 2;
-    
-    // minSlideCount가 설정되어 있고, 슬라이드 수가 해당 값 이하인 경우 애니메이션 비활성화
-    if (this.minSlideCount !== undefined && this.minSlideCount > 0 && this.totalSlides <= this.minSlideCount) {
-      this.isAnimationDisabled = true;
-      debug.log(`Animation disabled: slide count (${this.totalSlides}) <= minSlideCount (${this.minSlideCount})`);
+  private pxPerMs(): number {
+    if (this.autoSlideSpeed !== undefined) return this.autoSlideSpeed / 1000;
+    if (this.transitionDuration !== undefined) return this.layout!.stride / this.transitionDuration;
+    return 30 / 1000;
+  }
+
+  private startMotion(travel: number) {
+    this.animation?.cancel();
+    this.animation = null;
+    const track = this.track!;
+    if (this.frozen) {
+      track.style.transform = translateX(this.initialOffset);
     } else {
-      this.isAnimationDisabled = false;
-    }
-    
-    // 복제 조건:
-    // 1. minSlideCount가 undefined이면 기존처럼 자동 복제
-    // 2. minSlideCount가 설정되어 있고 슬라이드 수가 minSlideCount 초과이면 화면 채우기 위해 복제
-    const shouldDuplicate = this.minSlideCount === undefined 
-      ? this.totalSlides < autoMinSlides
-      : (this.totalSlides > this.minSlideCount && this.totalSlides < autoMinSlides);
-    
-    if (shouldDuplicate) {
-      const neededCopies = Math.ceil(autoMinSlides / this.totalSlides) - 1;
-      const originalSlides = [...this.slides];
-      
-      for (let copy = 0; copy < neededCopies; copy++) {
-        originalSlides.forEach(slide => {
-          const clone = slide.cloneNode(true) as HTMLElement;
-          this.slidesContainer.appendChild(clone);
-          this.slides.push(clone);
+      const { loop, start } = this.layout!;
+      this.duration = loop / this.pxPerMs();
+      if (typeof track.animate === 'function' && Number.isFinite(this.duration) && this.duration > 0) {
+        const head = { transform: translateX(start) };
+        const tail = { transform: translateX(start - loop) };
+        this.animation = track.animate(this.direction === 'left' ? [head, tail] : [tail, head], {
+          duration: this.duration,
+          iterations: Infinity,
+          easing: 'linear',
         });
       }
-      
-      this.totalSlides = this.slides.length;
+      this.setTravel(travel);
     }
-    
-    // totalDistance 계산
-    const slidesTotalWidth = this.stride * this.totalSlides;
-    
-    // fillContainerWidth가 true이고 슬라이드 너비가 컨테이너보다 작으면 컨테이너 너비 사용
-    if (this.fillContainerWidth && slidesTotalWidth < containerWidth) {
-      this.totalDistance = containerWidth;
-      debug.log(`Using container width for rotation: ${containerWidth}px`);
-    } else {
-      this.totalDistance = slidesTotalWidth;
-    }
-    
-    const maxHeight = Math.max(...this.slides.map(slide => slide.offsetHeight));
-    this.slidesContainer.style.height = `${maxHeight}px`;
+    this.sync();
   }
 
-  // origin.ts 패턴: gsap.set으로 각 슬라이드의 초기 x 위치 설정
-  private setupSlidePositions() {
-    // 기본 오프셋: 오른쪽 방향일 때는 슬라이드를 왼쪽(음수)에서 시작
-    const baseOffset = this.direction === 'right' ? -this.totalDistance : 0;
-    // 사용자 지정 초기 오프셋 추가
-    const offset = baseOffset + this.initialOffset;
-    
-    // 각 슬라이드를 개별 위치 설정
-    gsap.set(this.slides, {
-      x: (i) => offset + i * this.stride
-    });
+  private travel(): number {
+    if (!this.animation) return this.staticTravel;
+    return Number(this.animation.currentTime ?? 0) / this.duration - TRAVEL_BIAS;
   }
 
-  // origin.ts 패턴: modifiers에서 사용할 wrap 함수
-  private wrapX(x: number): number {
-    const xNum = parseFloat(x as any);
-    
-    // 왼쪽으로 이동 시: 박스가 왼쪽으로 완전히 벗어나면 오른쪽으로 wrapping
-    if (xNum < -this.stride) {
-      return (xNum % this.totalDistance + this.totalDistance) % this.totalDistance;
-    }
-    
-    // 오른쪽으로 이동 시: 박스가 오른쪽으로 완전히 벗어나면 왼쪽으로 wrapping
-    if (xNum > this.totalDistance - this.stride) {
-      return xNum % this.totalDistance;
-    }
-    
-    return xNum;
-  }
-
-  // origin.ts 패턴: 각 슬라이드를 개별 애니메이션, modifiers로 자동 wrap
-  private startContinuousAutoSlide() {
+  private setTravel(travel: number) {
     if (this.animation) {
-      this.animation.kill();
-      this.animation = null;
-    }
-
-    // minSlideCount 조건으로 애니메이션이 비활성화된 경우 스킵
-    if (this.isAnimationDisabled) {
-      debug.log('Animation is disabled due to minSlideCount setting');
-      return;
-    }
-
-    if (this.totalDistance <= 0) {
-      console.warn("GsapSlideCarousel: totalDistance is not valid");
-      return;
-    }
-
-    // duration 계산: autoSlideSpeed 우선, 없으면 transitionDuration 사용, 둘 다 없으면 기본값
-    let duration: number;
-    if (this.autoSlideSpeed !== undefined) {
-      // autoSlideSpeed: 픽셀/초 단위로 전체 거리를 이동하는 시간 계산
-      duration = this.totalDistance / this.autoSlideSpeed;
-    } else if (this.transitionDuration !== undefined) {
-      // transitionDuration: 슬라이드 하나 전환 시간(ms)을 기준으로 전체 duration 계산
-      const durationPerSlide = this.transitionDuration / 1000;
-      duration = durationPerSlide * this.totalSlides;
+      this.animation.currentTime = (travel + TRAVEL_BIAS) * this.duration;
     } else {
-      // 기본값: autoSlideSpeed 30
-      duration = this.totalDistance / 30;
-    }
-    
-    const directionMultiplier = this.direction === 'left' ? -1 : 1;
-    const movement = directionMultiplier * this.totalDistance;
-
-    debug.log(`Starting animation: direction=${this.direction}, duration=${duration.toFixed(2)}s`);
-
-    // origin.ts 패턴: 각 슬라이드를 개별 애니메이션
-    this.animation = gsap.to(this.slides, {
-      duration: duration,
-      ease: "none",
-      x: `${movement < 0 ? '-' : '+'}=${Math.abs(this.totalDistance)}`,
-      modifiers: {
-        x: gsap.utils.unitize(x => this.wrapX(x))
-      },
-      repeat: -1,
-      onUpdate: () => this.reportExposure()
-    });
-
-    if (this.isPausedState) {
-      this.animation.pause();
+      this.staticTravel = travel;
+      this.track!.style.transform = translateX(this.trackX(wrap(travel)));
     }
   }
 
-  private setupSlideClickEvents() {
-    this.slides.forEach((slide, index) => {
-      slide.removeEventListener('click', this.handleSlideClick);
-      slide.addEventListener('click', this.handleSlideClick);
-      slide.dataset.slideIndex = index.toString();
-    });
+
+  private trackX(phase: number): number {
+    if (this.frozen) return this.initialOffset;
+    const { loop, start } = this.layout!;
+    return this.direction === 'left' ? start - phase * loop : start - loop + phase * loop;
   }
 
-  private handleSlideClick = (e: Event) => {
-    // 드래그한 경우 클릭 이벤트 무시
-    if (this.hasDragged) {
-      debug.log('Click ignored: hasDragged=true');
-      this.hasDragged = false;
+  private setPauseReason(reason: PauseReason, on: boolean) {
+    if (on) this.pauseReasons.add(reason);
+    else this.pauseReasons.delete(reason);
+    this.sync();
+  }
+
+  private sync() {
+    const running = this.pauseReasons.size === 0;
+    if (this.animation) {
+      if (running) this.animation.play();
+      else this.animation.pause();
+    }
+    this.reportExposure();
+    const tracking = running && this.animation !== null && this.onExpose !== undefined
+      && this.exposed.size < this.legacyCount();
+    if (tracking && !this.exposureTimer) {
+      this.exposureTimer = setInterval(() => this.reportExposure(), EXPOSURE_INTERVAL);
+    } else if (!tracking) {
+      this.stopExposureTimer();
+    }
+  }
+
+  private stopExposureTimer() {
+    if (this.exposureTimer) {
+      clearInterval(this.exposureTimer);
+      this.exposureTimer = null;
+    }
+  }
+
+  private legacyCount(): number {
+    const n = this.originals.length;
+    const layout = this.layout;
+    if (!layout || this.frozen) return n;
+    const autoMin = Math.ceil(layout.view / layout.stride) + 2;
+    const duplicate = this.minSlideCount === undefined ? n < autoMin : n > this.minSlideCount && n < autoMin;
+    return duplicate ? n * Math.ceil(autoMin / n) : n;
+  }
+
+  private visibleIndices(): number[] {
+    const layout = this.layout;
+    if (!layout) return [];
+    const { view, width, stride, loop } = layout;
+    const visible: number[] = [];
+    const overlaps = (x: number) => Math.min(view, x + width) - Math.max(0, x) >= width / 2;
+    if (this.frozen) {
+      const x = this.trackX(0);
+      this.originals.forEach((_, i) => { if (overlaps(x + i * stride)) visible.push(i); });
+      return visible;
+    }
+    const total = this.legacyCount();
+    const distance = this.fillContainerWidth && total * stride < view ? view : total * stride;
+    const moved = this.travel() * loop;
+    for (let j = 0; j < total; j++) {
+      let x = this.direction === 'left'
+        ? this.initialOffset + j * stride - moved
+        : -distance + this.initialOffset + j * stride + moved;
+      if (x < -stride) x = ((x % distance) + distance) % distance;
+      else if (x > distance - stride) x = x % distance;
+      if (overlaps(x)) visible.push(j);
+    }
+    return visible;
+  }
+
+  private legacySlide(j: number): HTMLElement {
+    const n = this.originals.length;
+    const i = j % n;
+    if (j < n || !this.track) return this.originals[i];
+    const groups = this.track.children;
+    const group = groups[Math.min(groups.length - 1, Math.floor(j / n))] as HTMLElement;
+    return (group.children[i] as HTMLElement) ?? this.originals[i];
+  }
+
+  private reportExposure() {
+    if (!this.onExpose) return;
+    for (const j of this.visibleIndices()) {
+      if (this.exposed.has(j)) continue;
+      this.exposed.add(j);
+      this.onExpose(j, this.legacySlide(j));
+    }
+    if (this.exposed.size >= this.legacyCount()) this.stopExposureTimer();
+  }
+
+  private slideAt(e: MouseEvent): { originalIndex: number; element: HTMLElement } | null {
+    const target = e.target instanceof Element ? e.target : null;
+    const slide = target?.closest<HTMLElement>(`.${this.slideClass}`);
+    if (slide && this.track?.contains(slide)) {
+      const group = slide.parentElement!;
+      return { originalIndex: Array.prototype.indexOf.call(group.children, slide), element: slide };
+    }
+    const index = this.slideIndexAt(e);
+    return index < 0 ? null : { originalIndex: index, element: this.originals[index] };
+  }
+
+  private slideIndexAt(e: MouseEvent): number {
+    if (!this.layout || !this.track) return -1;
+    const { width, stride, loop } = this.layout;
+    let x = e.clientX - this.track.getBoundingClientRect().left;
+    if (!this.frozen) x -= loop * Math.floor(x / loop);
+    const i = Math.floor(x / stride);
+    return i >= 0 && i < this.originals.length && x - i * stride < width ? i : -1;
+  }
+
+  private handleClick = (e: MouseEvent) => {
+    if (this.suppressClick) {
+      this.suppressClick = false;
       return;
     }
-    if (this.isDragging || this.isTouchDragging) {
-      debug.log('Click ignored: currently dragging');
-      return;
-    }
-    const slide = e.currentTarget as HTMLElement;
-    const index = parseInt(slide.dataset.slideIndex || '0', 10);
-    debug.log(`Slide clicked: index=${index}`);
-    if (this.onClick) {
-      this.onClick(index, slide, e);
-    }
+    const hit = this.slideAt(e);
+    if (!hit) return;
+    this.onClick?.(hit.originalIndex, hit.element, e);
     this.pause();
   };
 
-  private reportExposure() {
-    const containerRect = this.slidesContainer.getBoundingClientRect();
-    const visibleSlides: number[] = [];
-    
-    this.slides.forEach((slide, index) => {
-      const slideRect = slide.getBoundingClientRect();
-      const visibilityThreshold = slideRect.width * 0.5;
-      const leftOverlap = Math.max(
-        0,
-        Math.min(containerRect.right, slideRect.right) - 
-        Math.max(containerRect.left, slideRect.left)
-      );
-      
-      if (leftOverlap >= visibilityThreshold) {
-        visibleSlides.push(index);
-      }
-    });
-    
-    const uniqueVisibleSlides = [...new Set(visibleSlides)];
-    const newlyExposedSlides = uniqueVisibleSlides.filter(
-      idx => !this.lastExposedIndexes.includes(idx)
-    );
+  private handlePointerDown = (e: PointerEvent) => {
+    if (!this.layout || this.frozen || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    this.cancelRelease();
+    this.drag = { pointerId: e.pointerId, startX: e.clientX, startTravel: this.travel(), moved: false };
+    this.suppressClick = false;
+    this.setPauseReason('drag', true);
+  };
 
-    if (newlyExposedSlides.length > 0 && this.onExpose) {
-      debug.log(`Newly exposed slides: [${newlyExposedSlides.join(', ')}]`);
-      newlyExposedSlides.forEach(idx => {
-        this.onExpose!(idx, this.slides[idx]);
-      });
-      this.lastExposedIndexes = [...this.lastExposedIndexes, ...newlyExposedSlides];
+  private handlePointerMove = (e: PointerEvent) => {
+    const drag = this.drag;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    if (!drag.moved && Math.abs(dx) > DRAG_THRESHOLD) {
+      drag.moved = true;
+      // 탭은 원래 대상에 클릭이 가도록 두고, 드래그로 판정된 뒤에만 포인터를 붙잡는다
+      this.container.setPointerCapture(e.pointerId);
     }
+    this.setTravel(drag.startTravel + (this.direction === 'left' ? -dx : dx) / this.layout!.loop);
+    this.reportExposure();
+  };
+
+  private handlePointerEnd = (e: PointerEvent) => {
+    const drag = this.drag;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    this.drag = null;
+    this.suppressClick = drag.moved;
+    this.pauseReasons.delete('user');
+    if (drag.moved) this.release();
+    this.setPauseReason('drag', false);
+  };
+
+  private nearestSnapPhase(phase: number): number {
+    const { stride, loop } = this.layout!;
+    let best = phase;
+    let bestDistance = Infinity;
+    for (let j = 0; j <= this.originals.length; j++) {
+      const candidate = wrap((this.direction === 'left' ? j : -j) * stride / loop);
+      const d = Math.abs(candidate - phase);
+      const distance = Math.min(d, 1 - d);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = candidate;
+      }
+    }
+    return best;
   }
 
-  private waitForImagesLoaded(container: HTMLElement, callback: () => void) {
-    const images = Array.from(container.querySelectorAll('img'));
-    let loaded = 0;
-    
-    if (images.length === 0) {
-      callback();
-      return;
+  private release() {
+    if (!this.layout) return;
+    if (this.resumeDelay > 0) {
+      this.pauseReasons.add('hold');
+      this.holdTimer = setTimeout(() => {
+        this.holdTimer = null;
+        this.setPauseReason('hold', false);
+      }, Math.max(this.resumeDelay, this.snapOnRelease ? SNAP_DURATION : 0));
     }
-    
-    images.forEach(img => {
-      if (img.complete) {
-        loaded++;
-        if (loaded === images.length) callback();
+    if (!this.snapOnRelease) return;
+    const fromTravel = this.travel();
+    const from = wrap(fromTravel);
+    const target = this.nearestSnapPhase(from);
+    let delta = target - from;
+    if (delta > 0.5) delta -= 1;
+    if (delta < -0.5) delta += 1;
+    if (Math.abs(delta) < 1e-6) return;
+    const begin = performance.now();
+    const step = (now: number) => {
+      const t = Math.min(1, (now - begin) / SNAP_DURATION);
+      const eased = 1 - Math.pow(1 - t, 3);
+      this.setTravel(fromTravel + delta * eased);
+      if (t < 1) {
+        this.snapFrame = requestAnimationFrame(step);
       } else {
-        img.addEventListener('load', () => {
-          loaded++;
-          if (loaded === images.length) callback();
-        });
-        img.addEventListener('error', () => {
-          loaded++;
-          if (loaded === images.length) callback();
-        });
-      }
-    });
-  }
-
-  private throttle<T extends (...args: any[]) => any>(
-    func: T,
-    limit: number
-  ): (...args: Parameters<T>) => void {
-    let inThrottle = false;
-    return (...args: Parameters<T>) => {
-      if (!inThrottle) {
-        func.apply(this, args);
-        inThrottle = true;
-        setTimeout(() => {
-          inThrottle = false;
-        }, limit);
+        this.snapFrame = 0;
+        this.reportExposure();
       }
     };
+    this.snapFrame = requestAnimationFrame(step);
   }
 
-  private throttledResize = this.throttle(() => {
-    if (this.animation) {
-      this.animation.kill();
-      this.animation = null;
-    }
-    this.calculateDimensions();
-    this.setupSlidePositions();
-    this.startContinuousAutoSlide();
-    this.reportExposure();
-  }, 200);
-
-  private addEventListeners() {
-    // 드래그 이벤트
-    if (this.enableDrag) {
-      // origin.ts 패턴: 마우스 드래그는 progress로 제어
-      this.slidesContainer.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        this.isDragging = true;
-        this.hasDragged = false;
-        this.dragStartX = e.clientX;
-        this.startProgress = this.animation?.progress() ?? 0;
-        this.animation?.pause();
-        this.slidesContainer.style.cursor = "grabbing";
-        document.body.style.userSelect = "none";
-      });
-
-      window.addEventListener('mousemove', (e) => {
-        if (!this.isDragging || !this.animation) return;
-        const deltaX = e.clientX - this.dragStartX;
-        
-        // 5px 이상 이동하면 드래그로 간주
-        if (Math.abs(deltaX) > 5) {
-          this.hasDragged = true;
-        }
-        
-        // direction에 따라 드래그 반응 조정
-        // left: 왼쪽으로 흐름, 오른쪽 드래그 시 역행 (progress 감소)
-        // right: 오른쪽으로 흐름, 오른쪽 드래그 시 순행 (progress 증가)
-        const directionMultiplier = this.direction === 'left' ? -1 : 1;
-        const progressChange = (deltaX / this.totalDistance) * directionMultiplier;
-        let newProgress = this.startProgress + progressChange;
-        newProgress = ((newProgress % 1) + 1) % 1;
-        this.animation.progress(newProgress);
-      });
-
-      window.addEventListener('mouseup', () => {
-        if (!this.isDragging) return;
-        this.isDragging = false;
-        this.slidesContainer.style.cursor = "";
-        document.body.style.userSelect = "";
-        this.animation?.play();
-      });
-
-      // origin.ts 패턴: 터치 드래그도 progress로 제어
-      this.slidesContainer.addEventListener('touchstart', (e: TouchEvent) => {
-        if (e.touches.length !== 1) return;
-        this.isTouchDragging = true;
-        this.dragStartX = e.touches[0].clientX;
-        this.startProgress = this.animation?.progress() ?? 0;
-        this.animation?.pause();
-      }, { passive: true });
-
-      window.addEventListener('touchmove', (e: TouchEvent) => {
-        if (!this.isTouchDragging || e.touches.length !== 1 || !this.animation) return;
-        const deltaX = e.touches[0].clientX - this.dragStartX;
-        // direction에 따라 드래그 반응 조정
-        const directionMultiplier = this.direction === 'left' ? -1 : 1;
-        const progressChange = (deltaX / this.totalDistance) * directionMultiplier;
-        let newProgress = this.startProgress + progressChange;
-        newProgress = ((newProgress % 1) + 1) % 1;
-        this.animation.progress(newProgress);
-      }, { passive: true });
-
-      window.addEventListener('touchend', () => this.handleTouchEndOrCancel());
-      window.addEventListener('touchcancel', () => this.handleTouchEndOrCancel());
-    }
-
-    // Hover 일시정지
-    if (this.pauseOnHover) {
-      this.slidesContainer.addEventListener('mouseenter', () => {
-        if (!this.isDragging && !this.isTouchDragging) {
-          this.pause();
-        }
-      });
-      
-      this.slidesContainer.addEventListener('mouseleave', () => {
-        if (this.isDragging) {
-          this.isDragging = false;
-          this.slidesContainer.style.cursor = "";
-          document.body.style.userSelect = "";
-          this.animation?.play();
-        } else if (this.isPausedState) {
-          this.play();
-        }
-      });
-    }
-
-    // 탭 숨김 시 일시정지
-    if (this.pauseOnHidden) {
-      document.addEventListener('visibilitychange', () => {
-        if (document.hidden) {
-          this.pause();
-        } else {
-          this.play();
-        }
-      });
-    }
-
-    // 리사이즈
-    window.addEventListener('resize', this.throttledResize);
+  private cancelRelease() {
+    if (this.snapFrame) cancelAnimationFrame(this.snapFrame);
+    this.snapFrame = 0;
+    if (this.holdTimer) clearTimeout(this.holdTimer);
+    this.holdTimer = null;
+    this.pauseReasons.delete('hold');
   }
 
-  private handleTouchEndOrCancel() {
-    if (!this.isTouchDragging) return;
-    this.isTouchDragging = false;
-    this.animation?.play();
+  private addEventListeners(options: CarouselOptions) {
+    const container = this.container;
+    this.listen(container, 'click', this.handleClick);
+
+    if (options.enableDrag ?? true) {
+      this.listen(container, 'pointerdown', this.handlePointerDown);
+      this.listen(container, 'pointermove', this.handlePointerMove);
+      this.listen(container, 'pointerup', this.handlePointerEnd);
+      this.listen(container, 'pointercancel', this.handlePointerEnd);
+      // 붙잡기 전(5px 이내)에 마우스가 컨테이너를 벗어나면 pointerup 을 받을 수 없다
+      this.listen(container, 'pointerleave', this.handlePointerEnd);
+      this.listen(container, 'dragstart', (e: DragEvent) => e.preventDefault());
+    }
+
+    if (options.pauseOnHover ?? true) {
+      this.listen(container, 'pointerenter', (e: PointerEvent) => {
+        if (e.pointerType === 'mouse') this.setPauseReason('hover', true);
+      });
+      this.listen(container, 'pointerleave', () => this.setPauseReason('hover', false));
+    }
+
+    if (options.pauseOnHidden ?? true) {
+      if (document.hidden) this.pauseReasons.add('hidden');
+      this.listen(document, 'visibilitychange', () => this.setPauseReason('hidden', document.hidden));
+    }
+
+    if (this.track && typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(() => this.measure());
+      observer.observe(container);
+      observer.observe(this.originals[0]);
+      this.cleanups.push(() => observer.disconnect());
+    }
   }
 
   // ===== Static Methods =====
@@ -548,76 +485,37 @@ class GsapSlideCarousel implements IGsapSlideCarousel {
    * containerSelector로 여러 요소를 찾으면 자동으로 모두 초기화합니다.
    * @param options 캐러셀 옵션
    * @returns 단일 인스턴스 또는 인스턴스 배열
-   * 
-   * @example
-   * ```typescript
-   * // 단일 캐러셀
-   * const carousel = GsapSlideCarousel.create({
-   *   containerSelector: '#my-carousel',
-   *   autoSlideSpeed: 100
-   * });
-   * 
-   * // 여러 캐러셀 자동 초기화 (containerSelector로 여러 개 찾으면 모두 초기화)
-   * const carousels = GsapSlideCarousel.create({
-   *   containerSelector: '.gsap-carousel-container',
-   *   autoSlideSpeed: 100
-   * });
-   * ```
    */
   public static create(options: CarouselOptions = {}): GsapSlideCarousel | GsapSlideCarousel[] {
     const multiple = options.multiple ?? true;
+    const target = options.container || options.containerSelector || '.gsap-carousel-container';
     let containers: HTMLElement[] = [];
-    
-    // container 처리
-    if (options.container) {
-      if (typeof options.container === 'string') {
-        if (multiple) {
-          containers = Array.from(document.querySelectorAll<HTMLElement>(options.container));
-        } else {
-          const el = document.querySelector<HTMLElement>(options.container);
-          if (el) containers = [el];
-        }
-      } else {
-        containers = [options.container];
-      }
-    } else if (options.containerSelector) {
-      // 하위 호환성
-      if (multiple) {
-        containers = Array.from(document.querySelectorAll<HTMLElement>(options.containerSelector));
-      } else {
-        const el = document.querySelector<HTMLElement>(options.containerSelector);
-        if (el) containers = [el];
-      }
+    if (typeof target !== 'string') {
+      containers = [target];
+    } else if (multiple) {
+      containers = Array.from(document.querySelectorAll<HTMLElement>(target));
     } else {
-      // 기본값
-      if (multiple) {
-        containers = Array.from(document.querySelectorAll<HTMLElement>('.gsap-carousel-container'));
-      } else {
-        const el = document.querySelector<HTMLElement>('.gsap-carousel-container');
-        if (el) containers = [el];
-      }
+      const el = document.querySelector<HTMLElement>(target);
+      if (el) containers = [el];
     }
-    
+
     if (containers.length === 0) {
       throw new Error('Container element(s) not found');
     }
-    
+
     const instances: GsapSlideCarousel[] = [];
-    
     for (const container of containers) {
       try {
-        const instance = new GsapSlideCarousel(container, options);
-        instances.push(instance);
+        instances.push(new GsapSlideCarousel(container, options));
       } catch (error) {
         console.error('Failed to initialize carousel for container:', container, error);
       }
     }
-    
+
     if (instances.length === 0) {
       throw new Error('Failed to initialize any carousel');
     }
-    
-    // 하나만 찾았으면 단일 인스턴스 반환, 여러 개면 배열 반환
+
     return instances.length === 1 ? instances[0] : instances;
   }
 
@@ -626,22 +524,6 @@ class GsapSlideCarousel implements IGsapSlideCarousel {
    * @param selector 캐러셀 컨테이너를 찾을 선택자 (기본값: '.gsap-carousel-container')
    * @param defaultOptions 모든 캐러셀에 적용할 기본 옵션
    * @returns 생성된 캐러셀 인스턴스 배열
-   * 
-   * @example
-   * ```typescript
-   * // HTML에 여러 캐러셀이 있을 때
-   * // <div class="gsap-carousel-container">...</div>
-   * // <div class="gsap-carousel-container">...</div>
-   * 
-   * // 모든 캐러셀을 한번에 초기화
-   * const carousels = GsapSlideCarousel.initAll();
-   * 
-   * // 커스텀 옵션으로 초기화
-   * const carousels = GsapSlideCarousel.initAll('.gsap-carousel-container', {
-   *   autoSlideSpeed: 100,
-   *   pauseOnHover: true
-   * });
-   * ```
    */
   public static initAll(
     selector: string = '.gsap-carousel-container',
@@ -652,92 +534,71 @@ class GsapSlideCarousel implements IGsapSlideCarousel {
       containerSelector: selector,
       multiple: true
     });
-    
     return Array.isArray(result) ? result : [result];
   }
 
   // ===== Public Methods =====
 
   public play(): void {
-    debug.log('play() called');
-    this.isPausedState = false;
-    if (this.animation) {
-      debug.log('Resuming existing animation');
-      this.animation.resume();
-    } else {
-      debug.log('Starting new animation');
-      this.startContinuousAutoSlide();
-    }
+    this.cancelRelease();
+    this.setPauseReason('user', false);
   }
 
   public pause(): void {
-    debug.log('pause() called');
-    this.isPausedState = true;
-    if (this.animation) {
-      debug.log('Pausing animation');
-      this.animation.pause();
-    }
+    this.setPauseReason('user', true);
   }
 
+  /** @param duration 슬라이드 하나가 지나가는 시간 (ms) */
   public setSpeed(duration: number): void {
     if (duration <= 0) {
       console.warn('Duration must be greater than 0');
       return;
     }
-    debug.log(`setSpeed() called: ${duration}ms per slide`);
     this.transitionDuration = duration;
-    this.autoSlideSpeed = undefined;  // transitionDuration 우선 적용
-    if (this.animation && !this.isPausedState) {
-      debug.log('Restarting animation with new speed');
-      this.startContinuousAutoSlide();
-    }
+    this.autoSlideSpeed = undefined;
+    if (this.layout) this.startMotion(this.travel());
   }
 
   public goToSlide(index: number, _animated: boolean = true): void {
-    if (index < 0 || index >= this.slides.length) {
+    if (index < 0 || index >= this.originals.length) {
       console.warn('Invalid slide index');
       return;
     }
-    
-    // TODO: 구현 필요
     console.warn('goToSlide not yet implemented');
   }
 
+  /**
+   * 사용자 정지 상태. 호버·탭 숨김·드래그로 잠시 멈춘 것은 포함하지 않는다.
+   * pause()·슬라이드 클릭·autoplay: false 로 켜지고, play() 나 (드래그할 수 있을 때) 컨테이너를 눌렀다 떼면 꺼진다.
+   */
   public isPaused(): boolean {
-    return this.isPausedState;
+    return this.pauseReasons.has('user');
   }
 
   public getVisibleSlides(): number[] {
-    const containerRect = this.slidesContainer.getBoundingClientRect();
-    const visibleSlides: number[] = [];
-    
-    this.slides.forEach((slide, index) => {
-      const slideRect = slide.getBoundingClientRect();
-      const visibilityThreshold = slideRect.width * 0.5;
-      const leftOverlap = Math.max(
-        0,
-        Math.min(containerRect.right, slideRect.right) - 
-        Math.max(containerRect.left, slideRect.left)
-      );
-      
-      if (leftOverlap >= visibilityThreshold) {
-        visibleSlides.push(index);
-      }
-    });
-    
-    return [...new Set(visibleSlides)];
+    return this.visibleIndices();
   }
 
   public destroy(): void {
-    // 애니메이션 정지
-    if (this.animation) {
-      this.animation.kill();
-      this.animation = null;
+    if (this.destroyed) return;
+    this.destroyed = true;
+    if (instances.get(this.container) === this) instances.delete(this.container);
+    this.cancelRelease();
+    this.animation?.cancel();
+    this.animation = null;
+    this.stopExposureTimer();
+    this.cleanups.forEach((cleanup) => cleanup());
+    this.cleanups = [];
+    this.drag = null;
+    this.layout = null;
+    if (this.track) {
+      this.track.replaceWith(...this.originals);
+      this.originals.forEach((slide, i) => {
+        const style = this.originalStyles[i];
+        if (style === null) slide.removeAttribute('style');
+        else slide.setAttribute('style', style);
+      });
     }
-    
-    // 상태 초기화
-    this.lastExposedIndexes = [];
-    this.slides = [];
   }
 }
 
