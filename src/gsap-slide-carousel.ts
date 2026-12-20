@@ -128,7 +128,7 @@ class GsapSlideCarousel implements IGsapSlideCarousel {
     }
 
     this.addEventListeners(options);
-    this.measure();
+    this.relayout();
     if (!this.track) queueMicrotask(() => this.notifyReady());
   }
 
@@ -150,22 +150,25 @@ class GsapSlideCarousel implements IGsapSlideCarousel {
     if (!this.destroyed) this.onReady?.();
   }
 
-  private measure() {
-    if (!this.track || this.destroyed) return;
+  private readLayout(): Layout | null {
     const view = this.container.clientWidth;
     const width = this.originals[0].getBoundingClientRect().width;
     const stride = width + this.slideSpace;
-    if (view <= 0 || width <= 0 || stride <= 0) return;
-    const previous = this.layout;
-    if (previous && previous.view === view && previous.width === width) return;
-
-    const travel = this.travel();
+    if (view <= 0 || width <= 0 || stride <= 0) return null;
     const n = this.originals.length;
     const loop = this.fillContainerWidth ? Math.max(n * stride, view) : n * stride;
     const lead = loop - (n - 1) * stride - width;
     const start = this.initialOffset - loop * Math.ceil((this.initialOffset - lead) / loop);
-    this.layout = { view, width, stride, loop, start };
+    return { view, width, stride, loop, start };
+  }
 
+  private relayout() {
+    if (!this.track || this.destroyed) return;
+    const layout = this.readLayout();
+    const previous = this.layout;
+    if (!layout || (previous && previous.view === layout.view && previous.width === layout.width)) return;
+    const travel = this.travel();
+    this.layout = layout;
     this.renderGroups();
     this.startMotion(travel);
     if (!previous) queueMicrotask(() => this.notifyReady());
@@ -471,7 +474,7 @@ class GsapSlideCarousel implements IGsapSlideCarousel {
     }
 
     if (this.track && typeof ResizeObserver === 'function') {
-      const observer = new ResizeObserver(() => this.measure());
+      const observer = new ResizeObserver(() => this.relayout());
       observer.observe(container);
       observer.observe(this.originals[0]);
       this.cleanups.push(() => observer.disconnect());
