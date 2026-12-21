@@ -374,10 +374,14 @@ class GsapSlideCarousel implements IGsapSlideCarousel {
     if (!drag || e.pointerId !== drag.pointerId) return;
     this.drag = null;
     this.suppressClick = drag.moved;
-    this.pauseReasons.delete('user');
+    this.cancelUserPauseOnPointerEnd();
     if (drag.moved) this.release();
     this.setPauseReason('drag', false);
   };
+
+  private cancelUserPauseOnPointerEnd() {
+    this.pauseReasons.delete('user');
+  }
 
   private nearestSnapPhase(phase: number): number {
     const { stride, loop } = this.layout!;
