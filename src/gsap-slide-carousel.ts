@@ -243,7 +243,6 @@ class GsapSlideCarousel implements IGsapSlideCarousel {
 
 
   private trackX(phase: number): number {
-    if (this.frozen) return this.initialOffset;
     const { loop, start } = this.layout!;
     return this.direction === 'left' ? start - phase * loop : start - loop + phase * loop;
   }
