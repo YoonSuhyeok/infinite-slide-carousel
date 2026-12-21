@@ -5,6 +5,7 @@ import type {
   ClickCallback,
   ReadyCallback
 } from "./carousel-types";
+import * as legacy from "./legacy-exposure";
 
 type PauseReason = 'user' | 'drag' | 'hover' | 'hidden' | 'hold';
 
@@ -279,44 +280,31 @@ class GsapSlideCarousel implements IGsapSlideCarousel {
   private legacyCount(): number {
     const n = this.originals.length;
     const layout = this.layout;
-    if (!layout || this.frozen) return n;
-    const autoMin = Math.ceil(layout.view / layout.stride) + 2;
-    const duplicate = this.minSlideCount === undefined ? n < autoMin : n > this.minSlideCount && n < autoMin;
-    return duplicate ? n * Math.ceil(autoMin / n) : n;
+    if (!layout) return n;
+    return legacy.count({ n, view: layout.view, stride: layout.stride, minSlideCount: this.minSlideCount, frozen: this.frozen });
   }
 
   private visibleIndices(): number[] {
     const layout = this.layout;
     if (!layout) return [];
-    const { view, width, stride, loop } = layout;
-    const visible: number[] = [];
-    const overlaps = (x: number) => Math.min(view, x + width) - Math.max(0, x) >= width / 2;
-    if (this.frozen) {
-      const x = this.trackX(0);
-      this.originals.forEach((_, i) => { if (overlaps(x + i * stride)) visible.push(i); });
-      return visible;
-    }
-    const total = this.legacyCount();
-    const distance = this.fillContainerWidth && total * stride < view ? view : total * stride;
-    const moved = this.travel() * loop;
-    for (let j = 0; j < total; j++) {
-      let x = this.direction === 'left'
-        ? this.initialOffset + j * stride - moved
-        : -distance + this.initialOffset + j * stride + moved;
-      if (x < -stride) x = ((x % distance) + distance) % distance;
-      else if (x > distance - stride) x = x % distance;
-      if (overlaps(x)) visible.push(j);
-    }
-    return visible;
+    return legacy.visibleIndices({
+      ...layout,
+      n: this.originals.length,
+      initialOffset: this.initialOffset,
+      direction: this.direction,
+      minSlideCount: this.minSlideCount,
+      fillContainerWidth: this.fillContainerWidth,
+      frozen: this.frozen,
+      travel: this.travel(),
+    });
   }
 
   private legacySlide(j: number): HTMLElement {
     const n = this.originals.length;
-    const i = j % n;
-    if (j < n || !this.track) return this.originals[i];
+    if (j < n || !this.track) return this.originals[j % n];
     const groups = this.track.children;
-    const group = groups[Math.min(groups.length - 1, Math.floor(j / n))] as HTMLElement;
-    return (group.children[i] as HTMLElement) ?? this.originals[i];
+    const { group, index } = legacy.slot(j, n, groups.length);
+    return (groups[group].children[index] as HTMLElement) ?? this.originals[index];
   }
 
   private reportExposure() {
